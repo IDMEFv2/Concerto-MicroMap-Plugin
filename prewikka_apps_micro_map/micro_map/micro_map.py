@@ -27,22 +27,27 @@ class MicroDatabase(database.DatabaseHelper):
         storage_path = self._get_storage_path()
 
         if not os.path.isfile(storage_path):
-            return {"assets": []}
+            return {"assets": [], "library": []}
 
         try:
             with open(storage_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
         except Exception:
-            return {"assets": []}
+            return {"assets": [], "library": []}
 
         if not isinstance(data, dict):
-            return {"assets": []}
+            return {"assets": [], "library": []}
 
         assets = data.get("assets", [])
         if not isinstance(assets, list):
-            return {"assets": []}
+            return {"assets": [], "library": []}
 
-        return {"assets": assets}
+        # Floor plans uploaded without an entity; a file saved before the library existed has none.
+        library = data.get("library", [])
+        if not isinstance(library, list):
+            library = []
+
+        return {"assets": assets, "library": library}
 
     def _save_storage(self, data):
         storage_path = self._get_storage_path()
@@ -237,8 +242,96 @@ class MicroDatabase(database.DatabaseHelper):
         return {"status": "success", "asset_ref": asset_ref, "svg_name": svg_name}
 
     def reset_all_floor_plans(self):
-        self._save_storage({"assets": []})
+        self._save_storage({"assets": [], "library": []})
         return {"status": "success"}
+
+    def _clean_library_name(self, svg_name):
+        svg_name = "" if svg_name is None else str(svg_name).strip()
+        if not svg_name:
+            raise error.PrewikkaUserError(_("Operation refused"), message=_("Missing svg_name"))
+        return svg_name
+
+    def get_library_plans(self):
+        library = self._load_storage()["library"]
+        return [
+            item["svg_name"] for item in library
+            if isinstance(item, dict) and isinstance(item.get("svg_name"), str) and item["svg_name"].strip()
+        ]
+
+    def add_plan_to_library(self, svg_name, svg_content, replace=False):
+        svg_name = self._clean_library_name(svg_name)
+        svg_content = "" if svg_content is None else str(svg_content)
+        if "<svg" not in svg_content.lower():
+            raise error.PrewikkaUserError(_("Operation refused"), message=_("The file is not an SVG"))
+
+        data = self._load_storage()
+        library = data["library"]
+        existing = next((item for item in library if isinstance(item, dict) and item.get("svg_name") == svg_name), None)
+
+        if existing and not replace:
+            return {"status": "exists", "svg_name": svg_name}
+
+        if existing:
+            existing["svg_content"] = svg_content
+        else:
+            library.append({"svg_name": svg_name, "svg_content": svg_content})
+
+        self._save_storage(data)
+        return {"status": "success", "svg_name": svg_name, "replaced": bool(existing)}
+
+    def delete_plan_from_library(self, svg_name):
+        svg_name = self._clean_library_name(svg_name)
+
+        data = self._load_storage()
+        library = data["library"]
+        kept_items = [item for item in library if not (isinstance(item, dict) and item.get("svg_name") == svg_name)]
+
+        if len(kept_items) == len(library):
+            return {"status": "no_match", "svg_name": svg_name}
+
+        data["library"] = kept_items
+        self._save_storage(data)
+        return {"status": "success", "svg_name": svg_name}
+
+    def associate_library_plan(self, asset_ref, svg_name, replace=False):
+        asset_ref = "" if asset_ref is None else str(asset_ref).strip()
+        svg_name = self._clean_library_name(svg_name)
+
+        if not asset_ref:
+            raise error.PrewikkaUserError(_("Operation refused"), message=_("Missing asset_ref"))
+
+        data = self._load_storage()
+        library_item = next(
+            (item for item in data["library"] if isinstance(item, dict) and item.get("svg_name") == svg_name), None
+        )
+        if not library_item:
+            return {"status": "no_match", "asset_ref": asset_ref, "svg_name": svg_name}
+
+        assets = data["assets"]
+        asset_entry = next((asset for asset in assets if asset.get("asset_ref") == asset_ref), None)
+        if not asset_entry:
+            asset_entry = {"asset_ref": asset_ref, "ref_type": "entity_name", "svg_items": []}
+            assets.append(asset_entry)
+
+        svg_items = asset_entry.setdefault("svg_items", [])
+        existing_svg = next((item for item in svg_items if item.get("svg_name") == svg_name), None)
+
+        if existing_svg and not replace:
+            return {"status": "exists", "asset_ref": asset_ref, "svg_name": svg_name}
+
+        # The entity gets its own copy: replacing a plan also drops its colour rules (start again from the library).
+        if existing_svg:
+            existing_svg["svg_content"] = library_item.get("svg_content")
+            existing_svg["object_rules"] = {}
+        else:
+            svg_items.append({
+                "svg_name": svg_name,
+                "svg_content": library_item.get("svg_content"),
+                "object_rules": {}
+            })
+
+        self._save_storage(data)
+        return {"status": "success", "asset_ref": asset_ref, "svg_name": svg_name, "replaced": bool(existing_svg)}
 
     def add_floor_plan_to_assets_without_plans(self, asset_refs, svg_name, svg_content, ref_type="entity_name"):
         svg_name = "" if svg_name is None else str(svg_name).strip()
@@ -506,6 +599,40 @@ class microMapView(view.View):
             svg_name=safe_name,
             svg_content=svg_content,
             ref_type="entity_name"
+        )
+
+    @staticmethod
+    def _is_true(value):
+        return str(value or "").strip().lower() in ("1", "true", "yes")
+
+    @view.route("/micro_map/list_floor_plan_library", methods=["GET", "POST"])
+    def list_floor_plan_library(self):
+        return self._db.get_library_plans()
+
+    @view.route("/micro_map/add_floor_plan_to_library", methods=["POST"])
+    def add_floor_plan_to_library(self):
+        params = env.request.parameters
+        return self._db.add_plan_to_library(
+            params.get("svg_name"), params.get("svg_content"), replace=self._is_true(params.get("replace"))
+        )
+
+    @view.route("/micro_map/add_floor_plan_preset_to_library", methods=["POST"])
+    def add_floor_plan_preset_to_library(self):
+        params = env.request.parameters
+        safe_name = self._sanitize_preset_filename(params.get("filename"))
+        return self._db.add_plan_to_library(
+            safe_name, self._load_floor_plan_preset_content(safe_name), replace=self._is_true(params.get("replace"))
+        )
+
+    @view.route("/micro_map/delete_floor_plan_from_library", methods=["POST"])
+    def delete_floor_plan_from_library(self):
+        return self._db.delete_plan_from_library(env.request.parameters.get("svg_name"))
+
+    @view.route("/micro_map/associate_floor_plan", methods=["POST"])
+    def associate_floor_plan(self):
+        params = env.request.parameters
+        return self._db.associate_library_plan(
+            params.get("asset_ref"), params.get("svg_name"), replace=self._is_true(params.get("replace"))
         )
 
     @view.route("/micro_map/get_micro_alerts_bulk_for_asset", methods=["POST"])

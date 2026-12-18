@@ -513,12 +513,18 @@
 #floorName,
 #floor-plan-select,
 #asset-switch-select,
+#asset-selector-upload,
 #asset-selector-load {
     width: 100%;
 }
 
+#asset-selector-upload,
 #asset-selector-load {
     max-width: 220px;
+}
+
+.library-hint {
+    color: #666;
 }
 
 .is-hidden {

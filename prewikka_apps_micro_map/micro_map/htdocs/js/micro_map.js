@@ -175,13 +175,14 @@ function buildAssetSelectorOverlay() {
     overlay.innerHTML = `
         <div id="asset-selector-card" class="crud-modal-border">
             <div class="custom-modal-header bg-primary">
-                <h3>Select an Asset</h3>
+                <h3>Select an Entity</h3>
             </div>
             <div class="custom-modal-body">
-                <p id="asset-selector-message">Choose an asset from Macro Map to open Micro Map.</p>
+                <p id="asset-selector-message">Choose an entity from Macro Map to open Micro Map.</p>
                 <select id="asset-selector-dropdown" class="modal-input"></select>
-                <div class="flex w-100 justify-end">
-                    <button id="asset-selector-load" class="btn btn-primary" type="button">Open selected asset</button>
+                <div class="flex w-100 justify-between gap-1">
+                    <button id="asset-selector-upload" class="btn btn-secondary" type="button">Upload floor plans</button>
+                    <button id="asset-selector-load" class="btn btn-primary" type="button">Open selected entity</button>
                 </div>
             </div>
         </div>
@@ -230,6 +231,11 @@ function showAssetSelector(entityNames, message) {
         loadBtn.addEventListener("click", onAssetSelectorLoadClick);
     }
 
+    const uploadBtn = overlay.querySelector("#asset-selector-upload");
+    if (uploadBtn) {
+        uploadBtn.addEventListener("click", openManageFloorPlansModal);
+    }
+
     populateAssetSelector(entityNames);
     if (message) {
         setAssetSelectorMessage(message);
@@ -242,7 +248,7 @@ async function onAssetSelectorLoadClick() {
     const dropdown = document.getElementById("asset-selector-dropdown");
     const selectedAsset = dropdown ? String(dropdown.value || "").trim() : "";
     if (!selectedAsset) {
-        setAssetSelectorMessage("No asset selected. Choose one from the list.");
+        setAssetSelectorMessage("No entity selected. Choose one from the list.");
         return;
     }
 
@@ -442,7 +448,8 @@ function hideContextMenu() {
     $("#MicroPopoverOption").hide();
 }
 
-function openManageFloorPlansModal() {
+async function openManageFloorPlansModal() {
+    await prepareManageFloorPlansModal();
     $("#manage-floor-plans-modal").css("display", "flex");
     syncMicroModalMask();
 }
@@ -1036,6 +1043,12 @@ async function applyFloorPlanPresetToMissingAssets(filename = MICRO_DEFAULT_FLOO
         return;
     }
 
+    // With no entity selected the sample goes in the library, to be associated later.
+    if (!ensureCurrentAssetRef({ warn: false })) {
+        await addPresetToFloorPlanLibrary(presetFilename);
+        return;
+    }
+
     let assets = [];
     try {
         const macroState = await fetchMacroMapState();
@@ -1123,7 +1136,7 @@ async function initializeListeners() {
 
     safeAddEventListener("manage-floor-plans", "click", async function () {
         await getPlansList(getSelectedPlanName() || null);
-        openManageFloorPlansModal();
+        await openManageFloorPlansModal();
     });
 
     safeAddEventListener("close-manage-floor-plans-modal", "click", function () {
@@ -1223,6 +1236,11 @@ async function initializeListeners() {
     safeAddEventListener("manage-upload-save-button", "click", async function () {
         await uploadAndSaveFloorPlanFromModal();
     });
+
+    $("#manage-library-list").off("change dblclick").on("change", updateLibraryButtons).on("dblclick", associateSelectedLibraryPlan);
+    $("#manage-library-entity-select").off("change").on("change", updateLibraryButtons);
+    $("#manage-library-associate-button").off("click").on("click", associateSelectedLibraryPlan);
+    $("#manage-library-delete-button").off("click").on("click", deleteSelectedLibraryPlan);
 
     safeAddEventListener("manage-delete-plan-button", "click", async function () {
         const selectedPlan = String($("#manage-delete-plan-dropdown").val() || "").trim();
@@ -1371,13 +1389,13 @@ async function initializeListeners() {
         }
 
         selectorMessage = availableEntityNames.length > 0
-            ? "Select an asset from Macro Map to continue."
-            : "No assets have been loaded on the macro map yet. Please upload some assets before trying again.";
+            ? "Select an entity from Macro Map to continue, or upload floor plans to associate them to the entities later."
+            : "No entities have been loaded on the Macro Map yet. Load them with Upload Entities in the Macro Map, or upload floor plans now and associate them to the entities later.";
     } catch (error) {
         console.error("Failed to load assets from Macro Map:", error);
         populateAssetSwitcher([]);
         selectorEntities = [];
-        selectorMessage = "Cannot load assets from Macro Map right now.";
+        selectorMessage = "Cannot load entities from Macro Map right now.";
     }
 
     setMainUiVisible(false);
@@ -2836,29 +2854,222 @@ async function loadFloorPlanToDb(planName = null) {
     return true;
 }
 
+function showManageLibraryMessage(text) {
+    $("#manage-library-message").text(text || "");
+}
+
+function microIsDrawioSvgText(svgText) {
+    const svgDoc = new DOMParser().parseFromString(String(svgText || ""), "image/svg+xml");
+    const root = svgDoc.documentElement;
+    return !svgDoc.querySelector("parsererror") && !!root && root.nodeName.toLowerCase() === "svg" && !!root.getAttribute("content");
+}
+
+// With an entity selected the modal shows its own floor plans too; without one only the library.
+async function prepareManageFloorPlansModal() {
+    const hasEntity = !!ensureCurrentAssetRef({ warn: false });
+    $("#manage-entity-plans-block").toggleClass("is-hidden", !hasEntity);
+    $("#manage-associate-current-row").toggleClass("is-hidden", !hasEntity);
+    showManageLibraryMessage("");
+    await refreshFloorPlanLibrary();
+}
+
+async function refreshFloorPlanLibrary() {
+    let planNames = [];
+    try {
+        const response = await $.ajax({ url: "/micro_map/list_floor_plan_library", type: "POST", dataType: "json" });
+        planNames = Array.isArray(response) ? response.map((name) => String(name || "").trim()).filter(Boolean) : [];
+    } catch (error) {
+        console.error("Failed to load the floor plans library", error);
+        showManageLibraryMessage("The library could not be loaded.");
+    }
+
+    let entityNames = [];
+    try {
+        entityNames = await fetchMacroMapEntityNames();
+    } catch (error) {
+        console.error("Failed to load the entities from Macro Map", error);
+    }
+
+    const currentEntity = ensureCurrentAssetRef({ warn: false });
+    const entities = normalizeAssetNames(currentEntity ? [currentEntity, ...entityNames] : entityNames);
+
+    const entitySelect = $("#manage-library-entity-select").empty();
+    entities.forEach((name) => {
+        entitySelect.append($("<option>", { value: name, text: microTruncateLabel(name, 40), title: name }));
+    });
+    if (currentEntity) entitySelect.val(currentEntity);
+    entitySelect.prop("disabled", !entities.length);
+    $("#manage-library-entity-note").toggleClass("is-hidden", entities.length > 0);
+
+    renderFloorPlanLibraryList(planNames);
+}
+
+function renderFloorPlanLibraryList(planNames) {
+    const list = $("#manage-library-list");
+    const previousSelection = list.val();
+
+    list.empty();
+    planNames.forEach((planName) => {
+        list.append($("<option>", { value: planName, text: planName, title: planName }));
+    });
+    if (previousSelection && planNames.includes(previousSelection)) list.val(previousSelection);
+
+    list.prop("disabled", !planNames.length);
+    $("#manage-library-empty").toggle(!planNames.length);
+    updateLibraryButtons();
+}
+
+function updateLibraryButtons() {
+    const hasPlan = !!$("#manage-library-list").val();
+    const hasEntity = !!$("#manage-library-entity-select").val();
+    $("#manage-library-delete-button").prop("disabled", !hasPlan);
+    $("#manage-library-associate-button").prop("disabled", !(hasPlan && hasEntity));
+}
+
+async function associateSelectedLibraryPlan() {
+    const planName = String($("#manage-library-list").val() || "").trim();
+    if (planName && $("#manage-library-entity-select").val()) {
+        await associateLibraryPlan(planName);
+    }
+}
+
+async function deleteSelectedLibraryPlan() {
+    const planName = String($("#manage-library-list").val() || "").trim();
+    if (planName) {
+        await deleteLibraryPlan(planName);
+    }
+}
+
+function postLibraryRequest(url, data) {
+    return $.ajax({ url: url, type: "POST", dataType: "json", data: data });
+}
+
+// Saves a floor plan in the library; asks before replacing one with the same name.
+async function saveSvgInLibrary(planName, svgText) {
+    let result = await postLibraryRequest("/micro_map/add_floor_plan_to_library", { svg_name: planName, svg_content: svgText });
+    if (result && result.status === "exists") {
+        if (!window.confirm(`The library already has a floor plan named "${planName}". Replace it?`)) {
+            showManageLibraryMessage("Nothing changed.");
+            return false;
+        }
+        result = await postLibraryRequest("/micro_map/add_floor_plan_to_library", { svg_name: planName, svg_content: svgText, replace: "true" });
+    }
+    return !!result && result.status === "success";
+}
+
+async function addPresetToFloorPlanLibrary(presetFilename) {
+    try {
+        const result = await postLibraryRequest("/micro_map/add_floor_plan_preset_to_library", { filename: presetFilename, replace: "true" });
+        showManageLibraryMessage(result && result.status === "success"
+            ? `"${presetFilename}" was added to the library.`
+            : "The sample could not be added to the library.");
+        await refreshFloorPlanLibrary();
+    } catch (error) {
+        console.error("Failed to add the sample to the library", error);
+        showManageLibraryMessage("The sample could not be added to the library.");
+    }
+}
+
+async function associateLibraryPlan(planName) {
+    const entityName = String($("#manage-library-entity-select").val() || "").trim();
+    if (!entityName) {
+        showManageLibraryMessage("Select an entity first.");
+        return;
+    }
+
+    try {
+        const request = { asset_ref: entityName, svg_name: planName };
+        let result = await postLibraryRequest("/micro_map/associate_floor_plan", request);
+        if (result && result.status === "exists") {
+            const message = `The entity "${entityName}" already has a floor plan named "${planName}". Replacing it removes the colour rules of that floor plan. Replace it?`;
+            if (!window.confirm(message)) {
+                showManageLibraryMessage("Nothing changed.");
+                return;
+            }
+            result = await postLibraryRequest("/micro_map/associate_floor_plan", { ...request, replace: "true" });
+        }
+
+        if (!result || result.status !== "success") {
+            showManageLibraryMessage("The floor plan could not be associated.");
+            return;
+        }
+
+        showManageLibraryMessage("");
+        if (entityName === ensureCurrentAssetRef({ warn: false })) {
+            await getPlansList(planName);
+            await loadFloorPlanToDb(planName);
+        }
+    } catch (error) {
+        console.error("Failed to associate the floor plan", error);
+        showManageLibraryMessage("The floor plan could not be associated.");
+    }
+}
+
+async function deleteLibraryPlan(planName) {
+    if (!window.confirm(`Delete "${planName}" from the library? The copies already saved for the entities are not deleted.`)) {
+        return;
+    }
+
+    try {
+        const result = await postLibraryRequest("/micro_map/delete_floor_plan_from_library", { svg_name: planName });
+        showManageLibraryMessage(result && result.status === "success"
+            ? `"${planName}" was deleted from the library.`
+            : "The floor plan was not found in the library.");
+        await refreshFloorPlanLibrary();
+    } catch (error) {
+        console.error("Failed to delete the floor plan from the library", error);
+        showManageLibraryMessage("The floor plan could not be deleted.");
+    }
+}
+
+// The floor plan always goes in the library; with an entity selected it is also saved for that entity.
 async function uploadAndSaveFloorPlanFromModal() {
     const planName = String($("#manage-plan-name").val() || "").trim();
     if (!planName) {
-        console.warn("Please provide a floor plan name.");
+        showManageLibraryMessage("Please provide a floor plan name.");
         return;
     }
 
     if (!selectedManageSvgText) {
-        console.warn("Please select an SVG file first.");
+        showManageLibraryMessage("Please select an SVG file first.");
         return;
     }
 
-    processSvg(selectedManageSvgText);
-    await refreshAlertsForCurrentMap();
-    await saveFloorPlanToDb(planName);
+    if (!microIsDrawioSvgText(selectedManageSvgText)) {
+        showManageLibraryMessage("The file is not a draw.io SVG: see the SVG template usage guide.");
+        return;
+    }
 
-    $("#floor-plan-select").val(planName);
-    $("#manage-delete-plan-dropdown").val(planName);
+    try {
+        if (!await saveSvgInLibrary(planName, selectedManageSvgText)) {
+            return;
+        }
+    } catch (error) {
+        console.error("Failed to save the floor plan in the library", error);
+        showManageLibraryMessage("The floor plan could not be saved.");
+        return;
+    }
+
+    const alsoForEntity = !!ensureCurrentAssetRef({ warn: false }) && $("#manage-associate-current").is(":checked");
+    if (alsoForEntity) {
+        processSvg(selectedManageSvgText);
+        await refreshAlertsForCurrentMap();
+        await saveFloorPlanToDb(planName);
+
+        $("#floor-plan-select").val(planName);
+        $("#manage-delete-plan-dropdown").val(planName);
+    }
+
     $("#manage-plan-name").val("");
     $("#manage-svg-filename").val("");
     $("#manage-svg-file-input").val("");
     selectedManageSvgName = "";
     selectedManageSvgText = "";
+
+    showManageLibraryMessage(alsoForEntity
+        ? `"${planName}" was saved in the library and for the current entity.`
+        : `"${planName}" was saved in the library.`);
+    await refreshFloorPlanLibrary();
 }
 
 async function deleteSelectedPlanFromDb(planName = null) {
@@ -2908,7 +3119,7 @@ async function deleteSelectedPlanFromDb(planName = null) {
 }
 
 async function resetMicroPluginState() {
-    const shouldProceed = window.confirm("Are you sure you want to permanently delete all floor plans for all assets? This action cannot be undone.");
+    const shouldProceed = window.confirm("Are you sure you want to permanently delete all floor plans, the library included, for all entities? This action cannot be undone.");
     if (!shouldProceed) {
         return;
     }

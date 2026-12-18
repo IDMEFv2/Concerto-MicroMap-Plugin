@@ -91,6 +91,10 @@
         <span class="bold">Floor plan name:</span>
         <input id="manage-plan-name" type="text" class="modal-input w-100" placeholder="e.g. First Floor">
       </div>
+      <div id="manage-associate-current-row" class="flex align-center gap-1 is-hidden">
+        <input id="manage-associate-current" type="checkbox" checked>
+        <label for="manage-associate-current">Also save it for the current entity</label>
+      </div>
       <div class="flex w-100 justify-end">
         <button id="manage-upload-save-button" class="btn btn-primary" type="button">Upload and save</button>
       </div>
@@ -103,13 +107,36 @@
     <hr class="modal-hr">
 
     <div class="crud-modal-section">
-      <span class="bold">Delete an existing floor plan</span>
-      <div class="flex gap-1 align-center">
-        <span class="bold">Saved plans:</span>
-        <select id="manage-delete-plan-dropdown" class="modal-input w-100"></select>
+      <span class="bold">Floor plans library</span>
+      <div class="flex flex-col gap-1 pl-1 pr-1">
+        <select id="manage-library-list" size="5" class="modal-input w-100" disabled></select>
+        <span id="manage-library-empty" class="library-hint">The library is empty. A floor plan uploaded above is saved here, with the name you give it, and can then be associated to an entity.</span>
+        <span class="library-hint">The floor plans of the library are kept as they are: associating one saves a copy for the chosen entity.</span>
+        <div class="flex gap-1 align-center">
+          <span class="bold">Entity:</span>
+          <select id="manage-library-entity-select" class="modal-input w-100"></select>
+        </div>
+        <span id="manage-library-entity-note" class="library-hint is-hidden">No entities on the Macro Map yet: load them with Upload Entities in the Macro Map to associate the floor plans.</span>
+        <div class="flex gap-1 justify-end">
+          <button id="manage-library-delete-button" class="btn btn-danger" type="button" disabled>Delete</button>
+          <button id="manage-library-associate-button" class="btn btn-primary" type="button" disabled>Associate</button>
+        </div>
+        <span id="manage-library-message" class="bold"></span>
       </div>
-      <div class="flex w-100 justify-end">
-        <button id="manage-delete-plan-button" class="btn btn-danger" type="button">Delete selected plan</button>
+    </div>
+
+    <div id="manage-entity-plans-block" class="crud-modal-section is-hidden">
+      <hr class="modal-hr">
+
+      <div class="crud-modal-section">
+        <span class="bold">Delete an existing floor plan</span>
+        <div class="flex gap-1 align-center">
+          <span class="bold">Saved plans:</span>
+          <select id="manage-delete-plan-dropdown" class="modal-input w-100"></select>
+        </div>
+        <div class="flex w-100 justify-end">
+          <button id="manage-delete-plan-button" class="btn btn-danger" type="button">Delete selected plan</button>
+        </div>
       </div>
     </div>
 
@@ -118,7 +145,7 @@
     <div class="crud-modal-section">
       <span class="bold">Plugin data management</span>
       <div class="flex align-center justify-between gap-1">
-        <span>Permanently delete all floor plans for all assets:</span>
+        <span>Permanently delete all floor plans, the library included, for all entities:</span>
         <button id="manage-reset-plugin-button" class="btn btn-danger" type="button">Reset Plugin</button>
       </div>
     </div>
