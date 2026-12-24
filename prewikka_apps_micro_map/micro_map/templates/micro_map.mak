@@ -1,3 +1,20 @@
+<%doc>
+  File: templates/micro_map.mak
+
+  Purpose: HTML template of the Micro Map page. It defines the sidebar (floor plan and entity selectors, refresh,
+  test buttons), the Manage floor plans window (upload, sample presets, library, delete, reset plugin), the colour
+  rules window, the empty state, the SVG container, the entity popover menu and the script loader.
+
+  Loaded by: the view microMapView in micro_map.py. Styles: htdocs/css/micro_map.css. Logic: htdocs/js/micro_map.js
+  (loaded here with $LAB after FileSaver; initializeListeners() runs when it is ready).
+
+  Main blocks, in order: sidebar-toggle and version label; #sidebar (#controls: return to Macro Map, Manage floor
+  plans, floor plan and entity selectors, Refresh data, test buttons); #manage-floor-plans-modal; #micro-rules-modal;
+  #micro-modal-mask; #main-map (empty state, #svg-container); #MicroPopoverOption (popover with Go to alerts table
+  and Edit color rules); script loader.
+
+  Functions: none (template).
+</%doc>
 <%!
   import pkg_resources
 %>

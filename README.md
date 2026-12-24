@@ -86,6 +86,11 @@ Users can define rules for each monitored object directly from the UI:
 - `/micro_map/delete_floor_plan_from_library`: Deletes a floor plan from the library by `svg_name`.
 - `/micro_map/associate_floor_plan`: Copies a library plan into an entity (`asset_ref`, `svg_name`, `replace`; replacing removes the colour rules).
 
+### 11. Code Organisation
+- **Comments in the code**: every source file starts with a header with its name, its purpose and how it is loaded, and a list of every function (or route) with one line each. A comment starting with `conf:` marks a value changed only in the code; `ui:` marks a variable changed from the interface (and where).
+- **File map**: `micro_map.py` (view `microMapView` and `MicroDatabase`: floor plans, library, rules and alerts in a JSON file under `/tmp/prewikka_micro_map`), `templates/micro_map.mak` (page, windows, script loader), `htdocs/js/micro_map.js` (all the page logic), `htdocs/css/micro_map.css` (styles), `htdocs/samples/` (sample floor plan presets and the draw.io template guide), `__init__.py` and `setup.py` (registration and packaging). `sql/install.py` has no code: the plugin does not use the Prewikka database, the package and the entry point are kept in case it is needed again.
+- **Uploaded SVG**: when a floor plan is shown, scripts, `on*` attributes and `javascript:` links are removed from the SVG; text values (plan names, rule patterns, IPs) are escaped before they are put in the page. A plan without an `<svg` element is refused when it is saved.
+
 ---
 
 ## Installation

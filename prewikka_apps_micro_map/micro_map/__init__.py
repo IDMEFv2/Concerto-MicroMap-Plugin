@@ -1,3 +1,11 @@
+# File: micro_map/__init__.py
+#
+# Purpose: registers the Micro Map plugin in Prewikka. The Micro_Map class below is the plugin entry point
+# (setup.py, entry point "prewikka.views") and exposes the view microMapView from micro_map.py.
+#
+# Classes:
+#   Micro_Map  - Prewikka plugin descriptor: name, author, version (from prewikka.version), description and views.
+
 from prewikka import pluginmanager, version
 
 from .micro_map import microMapView

@@ -1,3 +1,80 @@
+# File: micro_map/micro_map.py
+#
+# Purpose: backend of the Micro Map page. MicroDatabase keeps floor plans (SVG per entity), the plan library, the
+# colour rules of each object and the navigation context, in JSON files (no SQL database). microMapView is the
+# Prewikka view: it serves the page (listing) and the routes used by htdocs/js/micro_map.js to read and write
+# plans, presets, alerts and context. The template is templates/micro_map.mak.
+#
+# Comments in this file: "conf:" marks a value that is changed only in the code.
+#
+# Functions and routes, grouped by area (inside a group, in the order of the file):
+#
+#   --- JSON storage ---
+#   MicroDatabase._get_storage_path                                       - Creates /tmp/prewikka_micro_map if missing and returns the path of floor_plans.json inside it.
+#   MicroDatabase._load_storage                                           - Reads floor_plans.json and returns {assets, library}; falls back to empty lists on missing file, bad JSON or wrong types.
+#   MicroDatabase._save_storage                                           - Writes the data to a temp file in the storage dir and atomically replaces floor_plans.json.
+#   MicroDatabase.reset_all_floor_plans                                   - Overwrites the storage with empty assets and library, erasing every plan.
+#
+#   --- Floor plans per asset ---
+#   MicroDatabase.insert_floor_plan_into_db                               - Creates or updates an SVG (and optional object_rules) under an asset, creating the asset if needed; returns {result, asset_ref, svg_name}.
+#   MicroDatabase.get_floor_plan_from_db                                  - Returns {asset_ref, svg_name, svg_content, object_rules} for one asset/SVG pair, or None if missing.
+#   MicroDatabase.get_plans_list                                          - Returns the list of SVG names saved for one asset (empty list if none).
+#   MicroDatabase.get_plans_list_bulk                                     - Returns a dict asset_ref -> list of SVG names for many assets in a single storage read.
+#   MicroDatabase.save_object_rules                                       - Stores the rules list for one SVG object id of an asset's plan; returns status success or no_match.
+#   MicroDatabase.delete_floor_plan_from_db                               - Removes one SVG from an asset, dropping the asset when it has no SVG left; returns success or no_match.
+#   MicroDatabase.add_floor_plan_to_assets_without_plans                  - Gives the SVG to each listed asset that has no plan yet, skipping those that have one; returns applied/skipped lists.
+#   microMapView.add_floor_plan                                           - Route POST /micro_map/add_micro_floor_plan: saves an SVG with optional object_rules JSON for an asset; returns {result, asset_ref, svg_name}.
+#   microMapView.load_floor_plan                                          - Route POST /micro_map/load_micro_floor_plan: returns the stored plan (svg_content, object_rules) or null.
+#   microMapView.get_plans_list                                           - Route POST /micro_map/get_micro_plans_list: returns the JSON list of SVG names of one asset.
+#   microMapView.get_plans_list_bulk                                      - Route POST /micro_map/get_micro_plans_list_bulk: takes asset_refs (body or param) and returns a dict asset_ref -> SVG names.
+#   microMapView.save_micro_object_rules                                  - Route POST /micro_map/save_micro_object_rules: saves colour rules for one SVG object; returns success or no_match.
+#   microMapView.delete_floor_plan                                        - Route POST /micro_map/delete_micro_floor_plan: deletes one SVG of an asset; returns success or no_match.
+#
+#   --- Plan library ---
+#   MicroDatabase._clean_library_name                                     - Trims the SVG name and raises a user error if it is empty.
+#   MicroDatabase.get_library_plans                                       - Returns the names of all plans in the library (plans not tied to an entity).
+#   MicroDatabase.add_plan_to_library                                     - Adds an SVG to the library after checking it contains '<svg'; returns exists unless replace is set.
+#   MicroDatabase.delete_plan_from_library                                - Removes a plan from the library by name; returns success or no_match.
+#   MicroDatabase.associate_library_plan                                  - Copies a library plan to an asset (creating it if needed); replace resets that copy's object_rules.
+#   microMapView.list_floor_plan_library                                  - Route GET/POST /micro_map/list_floor_plan_library: returns the JSON list of library plan names.
+#   microMapView.add_floor_plan_to_library                                - Route POST /micro_map/add_floor_plan_to_library: adds an uploaded SVG to the library; returns success or exists.
+#   microMapView.add_floor_plan_preset_to_library                         - Route POST /micro_map/add_floor_plan_preset_to_library: copies a preset SVG into the library; returns success or exists.
+#   microMapView.delete_floor_plan_from_library                           - Route POST /micro_map/delete_floor_plan_from_library: deletes a library plan; returns success or no_match.
+#   microMapView.associate_floor_plan                                     - Route POST /micro_map/associate_floor_plan: copies a library plan to an asset; returns success, exists or no_match.
+#
+#   --- Presets ---
+#   microMapView._get_presets_dir                                         - Returns the package directory htdocs/samples/presets.
+#   microMapView._sanitize_preset_filename                                - Validates a preset filename: non-empty, no path components, must end in .svg; returns it or raises a user error.
+#   microMapView._load_floor_plan_preset_content                          - Reads a preset SVG from the presets directory (utf-8-sig) or raises 'Preset file not found'.
+#   microMapView._format_preset_display_name                              - Turns a preset filename into a title-case label, stripping .drawio.svg/.svg and underscores; defaults to 'Sample'.
+#   microMapView.list_floor_plan_presets                                  - Route GET /micro_map/list_floor_plan_presets: returns {status, presets:[{filename, display_name}]} of the preset SVGs.
+#   microMapView.apply_floor_plan_preset_to_missing                       - Route POST /micro_map/apply_floor_plan_preset_to_missing: applies a preset to listed assets without plans; returns applied/skipped summary.
+#
+#   --- Navigation context ---
+#   microMapView._get_navigation_context_path                             - Creates /tmp/prewikka_plugin_navigation if missing and returns the path of context.json.
+#   microMapView._get_current_user_id                                     - Returns the current request user's id as string, or 'anonymous'.
+#   microMapView._load_navigation_context                                 - Reads the navigation context file, returning {by_user: {}} on missing file or invalid content.
+#   microMapView._save_navigation_context                                 - Writes the navigation context dict to context.json (non-atomic).
+#   microMapView._pop_navigation_context_for_current_user                 - Removes and returns the current user's pending context (has_reference, asset_ref, ref_type, source, svg_name).
+#   microMapView.get_navigation_context                                   - Route GET/POST /micro_map/get_micro_navigation_context: returns and consumes the user's pending navigation context as JSON.
+#
+#   --- Alerts query ---
+#   microMapView.get_alerts_bulk_for_asset                                - Route POST /micro_map/get_micro_alerts_bulk_for_asset: queries IDMEFv2 alerts of an asset in a date range; returns {status, data, alerts_count, queried_fields}.
+#   microMapView.get_alerts_bulk_for_asset._to_text                       - Local helper: converts a value (first element if list) to a trimmed string.
+#   microMapView.get_alerts_bulk_for_asset._get                           - Local helper: returns row[index] or None if the row is too short.
+#   microMapView.get_alerts_bulk_for_asset._normalize_dataprovider_value  - Local helper: recursively cleans dataprovider values, dropping None-like items and parsing stringified lists/dicts.
+#
+#   --- Routes and misc ---
+#   microMapView.__init__                                                 - Initialises the view and creates the MicroDatabase helper.
+#   microMapView.listing                                                  - Route GET/POST /micro_map (permission IDMEF_VIEW, menu Alerts > Micro Map): renders micro_map.mak as the main page.
+#   microMapView.reset_micro_state                                        - Route POST /micro_map/reset_micro_state: wipes all stored plans and library; returns {status: success}.
+#   microMapView._is_true                                                 - Static helper: True if the value is '1', 'true' or 'yes' (case-insensitive).
+#   microMapView.get_time                                                 - Route GET /micro_map/get_micro_time: returns {start_date, end_date} of the Prewikka menu time range.
+#   microMapView.navigate_to_macro_map                                    - Route POST /micro_map/navigate_to_macro_map: returns a redirect response to /macro_map.
+#   microMapView.navigate_to_table_by_target_ip                           - Route POST /micro_map/navigate_to_table_by_target_ip: redirects to the IDMEFv2 alert listing filtered by target.ip, else no_match.
+#   microMapView.download_svg_guide                                       - Route POST /micro_map/download_svg_guide: returns the draw.io SVG guide .md as {status, filename, content_type, data_base64}.
+
+
 import pkg_resources
 import os
 import json
@@ -8,19 +85,13 @@ import base64
 from prewikka import database, template, view, error, mainmenu, response
 from prewikka.dataprovider import Criterion
 
-class Micro_Map(object):
-    def __init__(self, id_, name, category, description, criteria):
-        self.id_ = id_
-        self.name = name
-        self.category = category
-        self.description = description
-        self.criteria = criteria
-
 class MicroDatabase(database.DatabaseHelper):
     def _get_storage_path(self):
+        # conf: storage directory /tmp/prewikka_micro_map (world-writable, lost on reboot)
         storage_dir = "/tmp/prewikka_micro_map"
         if not os.path.exists(storage_dir):
             os.makedirs(storage_dir)
+        # conf: storage file name floor_plans.json
         return os.path.join(storage_dir, "floor_plans.json")
 
     def _load_storage(self):
@@ -62,6 +133,7 @@ class MicroDatabase(database.DatabaseHelper):
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)
 
+    # conf: default ref_type 'entity_name' for new assets
     def insert_floor_plan_into_db(self, asset_ref, svg_name, svg_content, ref_type="entity_name", object_rules=None):
         asset_ref = "" if asset_ref is None else str(asset_ref).strip()
         svg_name = "" if svg_name is None else str(svg_name).strip()
@@ -73,6 +145,9 @@ class MicroDatabase(database.DatabaseHelper):
 
         if not svg_name:
             raise error.PrewikkaUserError(_("Operation refused"), message=_("Missing svg_name"))
+
+        if "<svg" not in str(svg_content or "").lower():
+            raise error.PrewikkaUserError(_("Operation refused"), message=_("Invalid SVG content"))
 
         data = self._load_storage()
         assets = data["assets"]
@@ -420,17 +495,20 @@ class MicroDatabase(database.DatabaseHelper):
         }
 
 class microMapView(view.View):
+    # conf: plugin static files folder 'htdocs' published as 'micro_map'
     plugin_htdocs = (("micro_map", pkg_resources.resource_filename(__name__, 'htdocs')),)
 
     def __init__(self):
         view.View.__init__(self)
         self._db = MicroDatabase()
 
+    # conf: main route /micro_map, permission IDMEF_VIEW, menu Alerts > Micro Map
     @view.route("/micro_map", methods=["GET", "POST"], permissions=[N_("IDMEF_VIEW")], menu=(N_("Alerts"), N_("Micro Map")))
     def listing(self):
         return view.ViewResponse(template.PrewikkaTemplate(__name__, "templates/micro_map.mak").render(), menu=mainmenu.HTMLMainMenu())
 
     def _get_presets_dir(self):
+        # conf: presets folder htdocs/samples/presets
         return pkg_resources.resource_filename(__name__, "htdocs/samples/presets")
 
     def _sanitize_preset_filename(self, raw_filename):
@@ -463,6 +541,7 @@ class microMapView(view.View):
     def _format_preset_display_name(self, filename):
         safe_name = os.path.basename(str(filename or "").strip())
         if not safe_name:
+            # conf: default preset display name 'Sample'
             return "Sample"
 
         lower_name = safe_name.lower()
@@ -480,15 +559,18 @@ class microMapView(view.View):
         return cleaned.title()
 
     def _get_navigation_context_path(self):
+        # conf: navigation context directory /tmp/prewikka_plugin_navigation (shared with other plugins)
         storage_dir = "/tmp/prewikka_plugin_navigation"
         if not os.path.exists(storage_dir):
             os.makedirs(storage_dir)
+        # conf: navigation context file name context.json
         return os.path.join(storage_dir, "context.json")
 
     def _get_current_user_id(self):
         user_obj = env.request.__dict__.get("user")
         if user_obj and getattr(user_obj, "id", None):
             return str(user_obj.id)
+        # conf: fallback user id 'anonymous'
         return "anonymous"
 
     def _load_navigation_context(self):
@@ -603,6 +685,7 @@ class microMapView(view.View):
 
     @staticmethod
     def _is_true(value):
+        # conf: accepted truthy strings for the replace flag: 1, true, yes
         return str(value or "").strip().lower() in ("1", "true", "yes")
 
     @view.route("/micro_map/list_floor_plan_library", methods=["GET", "POST"])
@@ -697,6 +780,7 @@ class microMapView(view.View):
         params = env.request.parameters or {}
 
         asset_ref = _to_text(payload.get("asset_ref") or params.get("asset_ref"))
+        # conf: default alert query ref_type 'entity_name'
         ref_type = _to_text(payload.get("ref_type") or params.get("ref_type") or "entity_name")
         start_date = _to_text(payload.get("start_date") or params.get("start_date"))
         end_date = _to_text(payload.get("end_date") or params.get("end_date"))
@@ -704,6 +788,7 @@ class microMapView(view.View):
         if not asset_ref:
             return {"status": "no_match", "data": [], "alerts_count": 0}
 
+        # conf: mapping of 41 output names to idmefv2 fields queried per alert (entity, target, analyzer, sensor, source)
         query_field_specs = [
             ("entity_name", "idmefv2.entityname"),
             ("priority", "idmefv2.priority"),
@@ -757,6 +842,7 @@ class microMapView(view.View):
         if end_date:
             criteria += Criterion('idmefv2.create_time', '<=', end_date)
 
+        # conf: ref_type values that switch the alert filter to target.ip: ip, target_ip, idmefv2.target.ip
         if ref_type in ["ip", "target_ip", "idmefv2.target.ip"]:
             criteria += Criterion('idmefv2.target.ip', '=', asset_ref)
         else:
@@ -845,6 +931,8 @@ class microMapView(view.View):
                     asset_refs = json.loads(raw)
                 except Exception:
                     pass
+        if not isinstance(asset_refs, list):
+            asset_refs = []
         return self._db.get_plans_list_bulk(asset_refs)
 
     @view.route("/micro_map/save_micro_object_rules", methods=["POST"])
@@ -856,8 +944,8 @@ class microMapView(view.View):
 
         try:
             rules = json.loads(rules_raw or "[]")
-        except Exception:
-            rules = []
+        except ValueError:
+            raise error.PrewikkaUserError(_("Operation refused"), message=_("Invalid rules payload"))
 
         return self._db.save_object_rules(asset_ref, svg_name, object_id, rules)
 
@@ -869,6 +957,7 @@ class microMapView(view.View):
 
     @view.route("/micro_map/navigate_to_macro_map", methods=["POST"])
     def navigate_to_macro_map(self):
+        # conf: redirect target /macro_map
         return response.PrewikkaRedirectResponse("/macro_map")
 
     @view.route("/micro_map/navigate_to_table_by_target_ip", methods=["POST"])
@@ -890,7 +979,9 @@ class microMapView(view.View):
 
     @view.route("/micro_map/download_svg_guide", methods=["POST"])
     def download_svg_guide(self):
+        # conf: SVG guide file name drawio_svg_template_guide.md
         filename = "drawio_svg_template_guide.md"
+        # conf: SVG guide folder htdocs/samples
         samples_dir = pkg_resources.resource_filename(__name__, "htdocs/samples")
         file_path = os.path.join(samples_dir, filename)
 
@@ -903,8 +994,7 @@ class microMapView(view.View):
         return {
             "status": "success",
             "filename": filename,
+            # conf: download content type application/octet-stream
             "content_type": "application/octet-stream",
             "data_base64": b64
         }
-
-        return {"status": "no_match", "data": []}

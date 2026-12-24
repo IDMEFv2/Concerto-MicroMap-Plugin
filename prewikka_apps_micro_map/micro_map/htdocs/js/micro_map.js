@@ -1,10 +1,218 @@
+/*
+ * File: micro_map/htdocs/js/micro_map.js
+ *
+ * Purpose: logic of the Micro Map page: the floor plan (SVG) of one Macro Map entity with its monitored objects.
+ * It loads and saves floor plans and the plan library through the backend (micro_map.py), paints each object by
+ * colour rules from its alerts, shows tooltips, the object menu and the colour rules editor, places detection
+ * markers (people, cameras with field of view), and handles the sidebar, the entity selector and the Manage floor
+ * plans window. It shares the navigation context with the Macro Map.
+ *
+ * Loaded by templates/micro_map.mak with $LAB after FileSaver; the template then calls initializeListeners().
+ * Libraries: jQuery, FileSaver (saveAs). Backend routes: see micro_map.py.
+ *
+ * Comments in this file: "conf:" marks a value that is changed only in the code, "ui:" a variable that the user
+ * changes from the interface (the comment says where).
+ *
+ * Functions, grouped by area (inside a group, in the order of the file):
+ *
+ *   --- Navigation context & Macro Map data ---
+ *   loadNavigationContext                     - Fetches the navigation context (asset, ref type, svg name) from the backend and stores it, resetting it on error.
+ *   getCurrentAssetRef                        - Returns the current asset (entity) reference as a trimmed string.
+ *   getCurrentRefType                         - Returns the current reference type, defaulting to 'entity_name'.
+ *   ensureCurrentAssetRef                     - Returns the current asset reference, optionally logging a warning when it is empty.
+ *   saveLastSelectedAsset                     - Saves the selected asset reference in the browser localStorage.
+ *   loadLastSelectedAsset                     - Reads the last selected asset from localStorage (accepts old plain-string and object formats).
+ *   extractEntityNamesFromMacroState          - Extracts sorted unique entity names from the Macro Map state response.
+ *   extractMacroMapAssets                     - Returns the asset objects contained in the Macro Map state response.
+ *   normalizeEntityKey                        - Normalizes an entity name to trimmed lowercase for comparison.
+ *   fetchMacroMapEntityNames                  - Loads the Macro Map state and returns the entity names.
+ *   fetchMacroMapState                        - GETs the full Macro Map state from /macro_map/load_macro_state.
+ *   fetchMacroMapAlertsBulk                   - POSTs the entity names and date range to the Macro Map bulk alerts endpoint.
+ *   convertMacroMapAlertsToMicroMapRows       - Converts Macro Map alert arrays into row objects with named fields.
+ *   navigateToMacroMap                        - Detaches document handlers and asks the backend to navigate to the Macro Map.
+ *   navigateToAlertsTableByTargetIp           - Asks the backend to open the alerts table filtered by the given target IP.
+ *
+ *   --- Page layout, asset selector & empty state ---
+ *   setMainUiVisible                          - Shows or hides the map, sidebar and sidebar toggle; closes the sidebar drawer when showing.
+ *   setSidebarDrawerClosed                    - Opens or closes the sidebar drawer.
+ *   syncMicroMapEmptyState                    - Shows the 'No floor plan loaded' message only when no overlay, loading or SVG is present.
+ *   buildAssetSelectorOverlay                 - Builds the DOM of the 'Select an Entity' card with dropdown and Upload/Open buttons.
+ *   getAssetSelectorParent                    - Returns the element where the selector overlay is appended (parent of the map or body).
+ *   removeAssetSelector                       - Removes the selector overlay from the DOM and refreshes the empty state.
+ *   beginMicroMapLoading                      - Increments the loading counter and removes the selector card while loading.
+ *   endMicroMapLoading                        - Decrements the loading counter and refreshes the empty state.
+ *   showAssetSelector                         - Creates the selector overlay, binds its buttons, fills the dropdown and optional message.
+ *   onAssetSelectorLoadClick                  - Applies the chosen entity as current asset, loads its map and then its alerts.
+ *   setAssetSelectorMessage                   - Sets the text of the message paragraph in the selector card.
+ *   populateAssetDropdown                     - Fills a dropdown with asset names (truncated labels) and enables or disables its button.
+ *   populateAssetSelector                     - Fills the selector overlay dropdown with entity names.
+ *   populateAssetSwitcher                     - Fills the sidebar 'Current asset' dropdown, keeping the current asset selected.
+ *
+ *   --- Alert aggregation & refresh ---
+ *   refreshAlertsFromMacroMapFallback         - Loads bulk alerts from Macro Map for the current entity and applies them to the monitored objects.
+ *   createEmptySeverityCount                  - Returns a severity counter object with all zeros.
+ *   aggregateAlertRowsByTarget                - Groups alert rows by normalized target.
+ *   aggregateSeverityCountByTarget            - Counts alerts by severity for each normalized target.
+ *   applyAggregatedAlertsToMonitoredElements  - Updates counters, tooltips and colors of each monitored object from the alert rows.
+ *   refreshMicroData                          - Refresh button handler: reloads alerts for the map and the Macro Map fallback, spinning the icon.
+ *   refreshAlertsForCurrentMap                - Requests alerts for the current asset, applies them and redraws detection markers.
+ *   getDates                                  - Returns the platform time range converted to ISO strings, or null.
+ *   get_time                                  - GETs the current time range from the backend.
+ *
+ *   --- Modals & context menu ---
+ *   hideContextMenu                           - Hides the object context menu.
+ *   openManageFloorPlansModal                 - Prepares and displays the Manage floor plans modal.
+ *   closeManageFloorPlansModal                - Hides the Manage floor plans modal.
+ *   openMicroRulesModal                       - Opens the color-rules modal for the given monitored object and renders its rules.
+ *   closeMicroRulesModal                      - Hides the color-rules modal and clears the selected rule object.
+ *   syncMicroModalMask                        - Shows the modal backdrop only while at least one modal is visible.
+ *   detachMicroMapDocumentHandlers            - Removes the namespaced document click handler.
+ *   showContextMenuAtPosition                 - Positions the object context menu near the click, keeping it inside the window.
+ *
+ *   --- Utilities ---
+ *   microGenerateId                           - Generates a random UUID v4 string (Math.random based) used as rule id.
+ *   normalizeAssetNames                       - Returns unique non-empty trimmed asset names.
+ *   microPickFirstNonEmpty                    - Returns the first non-empty trimmed value of a list.
+ *   microClampNumber                          - Clamps a number between min and max.
+ *   convertToISO                              - Converts a UTC date string to 'YYYY-MM-DD HH:mm:ss.SSSSSS+00:00' using moment.
+ *   microTruncateLabel                        - Shortens text with '...' beyond a maximum length.
+ *   downloadBase64File                        - Decodes a base64 payload and downloads it with saveAs.
+ *
+ *   --- Color rules: editor & evaluation ---
+ *   microCreateDefaultRules                   - Returns a copy of DEFAULT_COLOR_RULES with fresh rule ids.
+ *   microNormalizeRules                       - Validates stored rules, assigning missing ids, or returns defaults when empty.
+ *   microGetSelectedObjectId                  - Finds the currently selected object id from state, popover attribute or rules grid.
+ *   microBuildObjectRulesPayload              - Builds an {objectId: rules} map of all monitored objects that have rules.
+ *   microEscapeHtml                           - Escapes text (user, SVG or alert values) before it is put into an HTML string.
+ *   microRenderRuleContentCell                - Builds the HTML of a single rule (percentage or regex) with its inputs.
+ *   microRenderRulesGrid                      - Renders the numbered list of rules with delete buttons into the modal container.
+ *   microComputePercentages                   - Computes High/Medium/Low percentages from severity counts.
+ *   microEvaluatePercentageRule               - Checks whether a percentage rule (metric, operator, value) matches the severity counts.
+ *   microEscapeRegexLiteral                   - Escapes regex special characters in a string.
+ *   microCompileContainsRegex                 - Builds a case-insensitive literal 'contains' regex from user text.
+ *   microEvaluateRegexRule                    - Tests the rule pattern against all alert descriptions, falling back to literal match if invalid.
+ *   microResolveColorByRules                  - Returns the color of the first matching rule, or the default green.
+ *   microSaveRulesForObject                   - POSTs the rules of one object to the backend for the current plan.
+ *   microRefreshMonitoredObjectColor          - Recolors an object with its rules and saves them.
+ *   microAddRuleToSelectedObject              - Inserts a new percentage or regex rule at the chosen position for the selected object.
+ *   microBindRulesEditor                      - Binds change and delete handlers on the rules grid container.
+ *
+ *   --- Initialization, asset switching & listeners ---
+ *   switchToAsset                             - Switches the current entity, reloads its floor plan and alerts under a loading state.
+ *   initializeMapForCurrentAsset              - Loads the plan list and opens the preferred, selected or first plan; otherwise clears the view.
+ *   initializeFloorPlanPresetButtons          - Fetches the sample presets and renders one button per preset in the modal.
+ *   applyFloorPlanPresetToMissingAssets       - Applies a sample floor plan to entities without plans, or to the library if none selected.
+ *   initializeListeners                       - Page entry point: binds all UI handlers and picks the initial entity from context, storage or selector.
+ *
+ *   --- Tooltips ---
+ *   ensureTrackedTooltipElement               - Creates (once) the floating tooltip div appended to the body.
+ *   setTooltipPlacementClass                  - Sets the CSS class for the tooltip arrow placement.
+ *   getDefaultTooltipAlertData                - Returns an empty tooltip data object with zero counters.
+ *   setTrackedTooltipContent                  - Stores sanitized IP and severity counters for an object's tooltip.
+ *   getAlertsHtmlForTooltip                   - Builds the tooltip HTML with the IP and colored High/Medium/Low/Info counters.
+ *   renderTrackedTooltip                      - Renders the tooltip contents for the given object.
+ *   positionTrackedTooltipForShape            - Places the tooltip above, below or beside the shape, clamped inside the map container.
+ *   showTrackedTooltip                        - Renders, shows and positions the tooltip for an element.
+ *   hideTrackedTooltip                        - Hides the tooltip.
+ *   registerTrackedElementTooltip             - Attaches hover, move, click and right-click handlers to a monitored element.
+ *
+ *   --- SVG shape painting ---
+ *   updateColor                               - Applies a color to all shapes of a monitored object.
+ *   normalizePaintValue                       - Trims and lowercases a paint value.
+ *   isPaintNoneOrTransparent                  - Tells whether a paint value is empty, none or transparent.
+ *   isWhiteLikePaint                          - Tells whether a paint value is white or near-white.
+ *   readStylePaint                            - Reads a paint property from the inline style attribute of a shape.
+ *   getShapePaint                             - Returns a paint property from style, falling back to the attribute.
+ *   setShapePaint                             - Writes a paint property in the inline style with !important.
+ *   applySmartColorToShape                    - Colors the stroke if visible, otherwise the fill, skipping invisible shapes.
+ *
+ *   --- Camera matching & geolocation geometry ---
+ *   extractComparableIp                       - Extracts a comparable IP (IPv4/IPv6) from a value or array, else the trimmed text.
+ *   normalizeAlertJoinKey                     - Normalizes a value into the key used to join alerts and objects.
+ *   normalizeMicroMatchKey                    - Join key lowercased, used for camera matching.
+ *   microGetAlertCameraCandidateKeys          - Collects normalized sensor/analyzer/target/source identifiers from an alert row.
+ *   microGetCameraCandidateKeys               - Collects normalized identifiers of a camera object for matching with alerts.
+ *   microIsCameraEntry                        - Heuristically decides whether a monitored entry is a camera.
+ *   microFindCameraForAlert                   - Finds the camera whose identifiers match an alert row.
+ *   microFindBeamForCamera                    - Finds the beam object sharing the camera's connection id.
+ *   microDebugResolveDetectionMarkers         - Resolves camera and beam for each alert and returns the results.
+ *   microParseRatio                           - Parses a value into a number clamped to 0..1 with fallback.
+ *   microGetSvgPointFromClientPoint           - Converts screen coordinates into SVG coordinates.
+ *   microGetBeamMarkerPosition                - Computes the fallback marker position inside the beam bounding box from ratios.
+ *   microDegToRad                             - Converts degrees to radians.
+ *   microRadToDeg                             - Converts radians to degrees.
+ *   microNormalizeAngleDeltaDeg               - Normalizes an angle into the range -180..180 degrees.
+ *   microParseGeoLocation                     - Parses lat/lon/alt from an object, array or text.
+ *   microDistanceMeters                       - Computes the haversine distance in meters between two coordinates.
+ *   microBearingDeg                           - Computes the compass bearing in degrees from one coordinate to another.
+ *   microParseCaptureZone                     - Parses the sensor capture zone from an object, array or JSON text.
+ *   microPickNumericField                     - Returns the first finite numeric field among the given names.
+ *   microGetCameraCoverageNumber              - Reads azimuth/FOV/range from the capture zone, then the beam, then a fallback.
+ *   microGetVisualCenterClient                - Returns the screen-space center and rectangle of an object's visual group.
+ *   microGetBeamCoordinateFrame               - Builds the camera-to-beam axis frame with near/far depth and max width.
+ *   microGetGeoBasedMarkerPosition            - Maps the geolocation of a detection into the beam cone, or null if outside FOV.
+ *
+ *   --- SVG loading & blinking ---
+ *   microGetObjectAttr                        - Reads a trimmed attribute from a draw.io object element.
+ *   microSanitizeSvgElement                   - Removes scripts, on* handlers and javascript: links from an uploaded SVG.
+ *   processSvgDocument                        - Parses the draw.io SVG, builds monitored entries with rules and tooltips, and shows it.
+ *   processSvg                                - Processes an SVG without stored rules (wrapper).
+ *   processSvgFromDb                          - Processes an SVG with stored rules (wrapper).
+ *   captureShapeOriginalPaint                 - Records which paint property and value a shape uses before blinking.
+ *   restoreShapeOriginalPaint                 - Restores a paint saved by captureShapeOriginalPaint.
+ *   blinkElement                              - Blinks the shapes of an object a number of times and then restores colors.
+ *   blinkRandomElement                        - Blinks a randomly chosen monitored object (test button).
+ *   blinkConnectedElement                     - Blinks the beam fill in red (test).
+ *   blinkRandomConnectedElement               - Blinks the beam of a random connection (test button).
+ *
+ *   --- Detection markers ---
+ *   microEnsureDetectionOverlay               - Gets or creates the SVG group holding detection markers.
+ *   microClearDetectionMarkers                - Empties the detection marker overlay.
+ *   microAddDetectionMarker                   - Draws a circle with icon and title tooltip at a point in the overlay.
+ *   microRenderDetectionMarkers               - Computes positions for all alerts, spreads overlaps and draws the markers.
+ *   microCreateSvgIcon                        - Builds a centered, scaled SVG icon group from the icon library.
+ *   microResolveDetectionIconName             - Chooses 'human' or 'fallback' icon from the alert source category.
+ *   microGetMarkerCollisionKey                - Builds a grid key to detect markers at nearly the same position.
+ *   microGetCollisionOffset                   - Computes the offset to spread overlapping markers on a line or circle.
+ *   microApplyMarkerOffset                    - Returns a point shifted by an offset.
+ *   microBuildOffsetMarkerPlacements          - Groups overlapping placements and applies offsets to them.
+ *
+ *   --- Floor plans (per-entity DB) ---
+ *   getSelectedPlanName                       - Returns the plan selected in the dropdown or the navigation context name.
+ *   renderPlansList                           - Fills the plan dropdowns and enables or disables the related buttons.
+ *   clearCurrentPlanView                      - Clears monitored objects, tooltips and the SVG container.
+ *   getPlansList                              - Fetches the floor plan names of the current entity, renders them and returns them.
+ *   saveFloorPlanToDb                         - Serializes the loaded SVG and rules and saves them for the current entity.
+ *   loadFloorPlanToDb                         - Loads a plan with its rules from the backend, displays it and refreshes alerts.
+ *   deleteSelectedPlanFromDb                  - Deletes a plan of the current entity and loads the next one or clears the view.
+ *   resetMicroPluginState                     - After confirmation deletes all plans and the library for all entities and resets the view.
+ *
+ *   --- Floor plan library ---
+ *   showManageLibraryMessage                  - Shows a status text in the Manage floor plans modal.
+ *   microIsDrawioSvgText                      - Checks that the text is a valid SVG with a draw.io 'content' attribute.
+ *   prepareManageFloorPlansModal              - Shows or hides entity-specific blocks and loads the library.
+ *   refreshFloorPlanLibrary                   - Loads library plans and entities and fills the library list and entity select.
+ *   renderFloorPlanLibraryList                - Fills the library list keeping the previous selection.
+ *   updateLibraryButtons                      - Enables Delete/Associate buttons based on the current selection.
+ *   associateSelectedLibraryPlan              - Associates the selected library plan to the selected entity.
+ *   deleteSelectedLibraryPlan                 - Deletes the selected library plan.
+ *   postLibraryRequest                        - POSTs a JSON-returning request to a library endpoint.
+ *   saveSvgInLibrary                          - Saves an SVG in the library, asking confirmation before replacing a same-named one.
+ *   addPresetToFloorPlanLibrary               - Adds a sample preset to the library and refreshes the list.
+ *   associateLibraryPlan                      - Associates a library plan to an entity, confirming replacement, and loads it if current.
+ *   deleteLibraryPlan                         - Deletes a plan from the library after confirmation.
+ *   uploadAndSaveFloorPlanFromModal           - Validates the uploaded SVG, saves it in the library and optionally for the current entity.
+ */
 const monitoredElements = new Map();
 const connectedElementsMap = new Map();
 const alertTooltipDataByObjectId = new Map();
 const trackedTooltipState = { element: null, objectId: null };
+// ui: Object clicked or right-clicked in the map (context menu: Go to alerts table / Edit color rules)
 let selectedMonitoredObjectId = null;
 let isMicroRefreshInProgress = false;
+// ui: Plan: Sidebar > Current floor plan > Open, or Manage floor plans > Upload and save / Associate / Delete
 var loadedSvg = "";
+// ui: Asset: entity picker at startup ('Select an Entity' > Open selected entity) or Sidebar > Current asset > Open
 const navigationContext = {
     has_reference: false,
     asset_ref: "",
@@ -12,15 +220,23 @@ const navigationContext = {
     source: "",
     svg_name: ""
 };
+// conf: jQuery event namespace for the document click handler
 const MICRO_MAP_DOC_EVENT_NS = ".microMap";
+// conf: localStorage key holding the last selected entity
 const MICRO_MAP_LAST_ASSET_KEY = "micro_map_last_asset";
+// conf: default sample floor plan filename (default argument of applyFloorPlanPresetToMissingAssets)
 const MICRO_DEFAULT_FLOOR_PRESET = "office_sample.drawio.svg";
 let microFloorPlanPresetInitPromise = null;
+// ui: Sidebar > Manage floor plans > Upload and save a new floor plan > Select SVG (X clears it)
 let selectedManageSvgName = "";
+// ui: Sidebar > Manage floor plans > Upload and save a new floor plan > Select SVG (file content)
 let selectedManageSvgText = "";
+// ui: Object context menu > Edit color rules (modal 'Define the object's color rules')
 let selectedMicroRuleObjectId = null;
 let microMapLoadingDepth = 0;
+// conf: default object color (green) when no rule matches
 const MICRO_DEFAULT_COLOR = "#5cb85c";
+// conf: default color rules: High>=70% red, Medium>=50% yellow, Low>=0% green (new objects)
 const DEFAULT_COLOR_RULES = [
     {
         ruleType: "percentage",
@@ -45,6 +261,7 @@ const DEFAULT_COLOR_RULES = [
     }
 ];
 
+// conf: sVG icon library for detection markers (human, fallback)
 const MICRO_DETECTION_ICON_LIBRARY = {
     human: {
         viewBox: "0 0 24 24",
@@ -277,15 +494,6 @@ function setAssetSelectorMessage(message) {
     if (messageNode) {
         messageNode.textContent = message;
     }
-}
-
-function syncMicroMapContainerOffset() {
-    const form = document.querySelector('#main.content.prewikka-resources-container form[action="/micro_map"]');
-    if (!form || !window.getComputedStyle) return;
-
-    const style = window.getComputedStyle(form);
-    const padLeft = Number.parseFloat(style.paddingLeft || "0") || 0;
-    form.style.setProperty("--micro-map-container-pad-left", `${padLeft}px`);
 }
 
 function extractEntityNamesFromMacroState(response) {
@@ -569,7 +777,16 @@ function microBuildObjectRulesPayload() {
     return objectRules;
 }
 
+const MICRO_HTML_ESCAPES = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+
+// Text that comes from the user, the SVG or the alerts and is put into an HTML string.
+function microEscapeHtml(text) {
+    return String(text ?? "").replace(/[&<>"']/g, (character) => MICRO_HTML_ESCAPES[character]);
+}
+
 function microRenderRuleContentCell(rule) {
+    const safeRuleId = microEscapeHtml(rule.ruleId);
+    // conf: colors selectable in the rule editor (red #FE0000, yellow #f0ad4e, green #5cb85c)
     const colorOptions = `
         <option value="#FE0000" ${rule.color === "#FE0000" ? "selected" : ""}>Red</option>
         <option value="#f0ad4e" ${rule.color === "#f0ad4e" ? "selected" : ""}>Yellow</option>
@@ -578,7 +795,7 @@ function microRenderRuleContentCell(rule) {
 
     if (rule.ruleType === "percentage") {
         return `
-            <div class="rule-content" data-rule-id="${rule.ruleId}">
+            <div class="rule-content" data-rule-id="${safeRuleId}">
                 <span>When</span>
                 <select class="rule-input modal-input" data-field="metric">
                     <option value="high" ${rule.metric === "high" ? "selected" : ""}>High</option>
@@ -604,21 +821,21 @@ function microRenderRuleContentCell(rule) {
 
     if (rule.ruleType === "regex") {
         return `
-            <div class="rule-content" data-rule-id="${rule.ruleId}">
+            <div class="rule-content" data-rule-id="${safeRuleId}">
                 <span>Turn</span>
                 <select class="rule-input modal-input" data-field="color">
                     ${colorOptions}
                 </select>
                 <span>when the word</span>
-                <input type="text" class="rule-input modal-input" data-field="pattern" value="${String(rule.pattern || "")}">
+                <input type="text" class="rule-input modal-input" data-field="pattern" value="${microEscapeHtml(rule.pattern || "")}">
                 <span>is found in an alert description</span>
             </div>
         `;
     }
 
     return `
-        <div class="rule-content" data-rule-id="${rule.ruleId}">
-            <span>Unsupported rule type: ${String(rule.ruleType || "unknown")}</span>
+        <div class="rule-content" data-rule-id="${safeRuleId}">
+            <span>Unsupported rule type: ${microEscapeHtml(rule.ruleType || "unknown")}</span>
         </div>
     `;
 }
@@ -634,7 +851,7 @@ function microRenderRulesGrid(containerEl, entry) {
             <div class="rules-grid">
                 <div class="rule-index">#${idx + 1}</div>
                 ${microRenderRuleContentCell(rule)}
-                <div class="rule-delete" data-rule-id="${rule.ruleId}">✕</div>
+                <div class="rule-delete" data-rule-id="${microEscapeHtml(rule.ruleId)}">✕</div>
             </div>
         `);
     });
@@ -790,6 +1007,7 @@ function microAddRuleToSelectedObject() {
             metric: "high",
             operator: ">=",
             value: 50,
+            // conf: default values of a new percentage rule (high, >=, 50, red) and regex rule (red)
             color: "#FE0000"
         };
     } else if (ruleType === "regex") {
@@ -831,6 +1049,7 @@ function microBindRulesEditor(containerSelector) {
         const field = target.dataset.field;
         let value = target.value;
         if (field === "value") {
+            if (value === "") return;
             value = Number(value);
         }
 
@@ -877,6 +1096,7 @@ function populateAssetDropdown(dropdownId, buttonId, entityNames, options = {}) 
     names.forEach((name) => {
         const option = document.createElement("option");
         option.value = name;
+        // conf: max dropdown label length (28 characters)
         option.textContent = microTruncateLabel(name, 28);
         option.title = name;
         dropdown.appendChild(option);
@@ -1123,9 +1343,6 @@ async function initializeListeners() {
         }
         el.addEventListener(eventName, handler);
     };
-    // syncMicroMapContainerOffset();
-    // window.addEventListener("resize", syncMicroMapContainerOffset);
-
     safeAddEventListener("load-plan-button", "click", function () {
         loadFloorPlanToDb()
     });
@@ -1314,7 +1531,6 @@ async function initializeListeners() {
         sidebar.classList.add("drawer-closed");
     });
 
-    safeAddEventListener("floor-plan-select", "change", function () {});
 
     safeAddEventListener("load-asset-button", "click", async function () {
         const dropdown = document.getElementById("asset-switch-select");
@@ -1451,6 +1667,7 @@ function setTrackedTooltipContent(objectId, tooltipData) {
 }
 
 function getAlertsHtmlForTooltip(entity) {
+    // conf: tooltip severity badge colors (high/medium/low/info)
     const colors = {
         high: "#FE0000",
         medium: "#f0ad4e",
@@ -1460,7 +1677,7 @@ function getAlertsHtmlForTooltip(entity) {
 
     return `
     <div style="font-size: 12px; line-height: 1.25; color: #444; text-align: center;">
-        <strong>IP:</strong> ${entity.target_ip || "-"}
+        <strong>IP:</strong> ${microEscapeHtml(entity.target_ip || "-")}
     </div>
     <div style="margin-top: 10px; border-top: 1px solid #ccc; padding-top: 8px; display: flex; gap: 4px; justify-content: center;">
         <div style="background:${colors.high}; color:white; padding:2px 6px; border-radius:3px; font-weight:bold;" title="High">${entity.a_high || 0}</div>
@@ -1489,6 +1706,7 @@ function positionTrackedTooltipForShape(shape) {
     const container = document.getElementById("svg-container");
     if (!container || typeof container.getBoundingClientRect !== "function") return;
 
+    // conf: tooltip margins from container and from shape (12px, 10px)
     const viewportMargin = 12;
     const tooltipGap = 10;
     const shapeRect = shape.getBoundingClientRect();
@@ -1614,57 +1832,6 @@ function registerTrackedElementTooltip(objectId, anchorElement) {
     });
 }
 
-function computeSeverityPercentages(severityCount) {
-    const high = Number(severityCount.High || 0);
-    const medium = Number(severityCount.Medium || 0);
-    const low = Number(severityCount.Low || 0);
-    const sum = high + medium + low;
-
-    if (sum <= 0) {
-        return { sum: 0, high: 0, medium: 0, low: 0 };
-    }
-
-    return {
-        sum,
-        high: (high / sum) * 100,
-        medium: (medium / sum) * 100,
-        low: (low / sum) * 100,
-    };
-}
-
-function evaluateDefaultColorRule(rule, percentages) {
-    if (!rule || rule.ruleType !== "percentage") return false;
-
-    const metric = (rule.metric || "").toLowerCase();
-    const metricValue = percentages[metric];
-    const threshold = Number(rule.value);
-
-    if (!Number.isFinite(metricValue) || !Number.isFinite(threshold)) {
-        return false;
-    }
-
-    switch (rule.operator) {
-        case ">=": return metricValue >= threshold;
-        case ">": return metricValue > threshold;
-        case "<=": return metricValue <= threshold;
-        case "<": return metricValue < threshold;
-        case "==": return metricValue === threshold;
-        default: return false;
-    }
-}
-
-function resolveDefaultColorFromRules(severityCount) {
-    const percentages = computeSeverityPercentages(severityCount);
-
-    for (const rule of DEFAULT_COLOR_RULES) {
-        if (evaluateDefaultColorRule(rule, percentages)) {
-            return rule.color;
-        }
-    }
-
-    return "#5cb85c";
-}
-
 function updateColor(id, newColor) {
     const data = monitoredElements.get(id);
     if (!data) {
@@ -1693,6 +1860,7 @@ function isWhiteLikePaint(value) {
     const paint = normalizePaintValue(value);
     if (!paint) return false;
 
+    // conf: paint values considered white-like (#fff, #fafafa, rgb(255/250/249))
     if (paint.includes("#fff") || paint.includes("#ffffff") || paint.includes("rgb(255")) {
         return true;
     }
@@ -1968,8 +2136,6 @@ function microDebugResolveDetectionMarkers(alertRows) {
             }
         };
     });
-
-    console.log("[Micro Map] detection resolver results", results);
     return results;
 }
 
@@ -2333,6 +2499,7 @@ function microGetGeoBasedMarkerPosition(svgElement, row, cameraEntry, beamEntry)
     }
 
     const halfFovDeg = Number(horizontalFovDeg) / 2;
+    // conf: fOV tolerance of 5 degrees for geolocated markers
     const fovToleranceDeg = 5;
 
     // If the detected object is clearly outside the camera cone, keep the old fallback.
@@ -2360,6 +2527,7 @@ function microGetGeoBasedMarkerPosition(svgElement, row, cameraEntry, beamEntry)
 
     // Width grows with distance from the camera.
     // Keep a small minimum so very near detections remain visible and not glued to the axis.
+    // conf: minimum lateral scale 0.10 for geolocated markers
     const lateralScale = Math.max(0.10, distanceRatio);
     const lateral = angleRatio * frame.maxL * lateralScale;
 
@@ -2384,18 +2552,6 @@ function microGetGeoBasedMarkerPosition(svgElement, row, cameraEntry, beamEntry)
     return point;
 }
 
-function microGetMarkerTextForAlert(row) {
-    const categories = Array.isArray(row?.source_category)
-        ? row.source_category
-        : [row?.source_category].filter(Boolean);
-
-    if (categories.includes("Object.LivingBeings.Human")) {
-        return "👤";
-    }
-
-    return "!";
-}
-
 function microAddDetectionMarker(svgElement, overlay, point, row, index) {
     if (!svgElement || !overlay || !point) return;
 
@@ -2406,6 +2562,7 @@ function microAddDetectionMarker(svgElement, overlay, point, row, index) {
     marker.setAttribute("transform", `translate(${point.x} ${point.y})`);
 
     const circle = document.createElementNS(ns, "circle");
+    // conf: marker size and style: circle radius 16, red stroke #FE0000 width 3, icon size 22
     circle.setAttribute("r", "16");
     circle.setAttribute("fill", "#ffffff");
     circle.setAttribute("stroke", "#FE0000");
@@ -2480,21 +2637,6 @@ function microRenderDetectionMarkers(alertRows) {
 
     microBuildOffsetMarkerPlacements(placements);
 
-    console.log("[Micro Map] detection marker placements", placements.map((placement) => ({
-        index: placement.index,
-        icon: microResolveDetectionIconName(placement.row),
-        source_category: placement.row?.source_category || null,
-        source_geolocation: placement.row?.source_geolocation || null,
-        sensor_geolocation: placement.row?.sensor_geolocation || placement.cameraEntry?.sensor_geolocation || null,
-        beam_id: placement.beamEntry?.beam_id || null,
-        beam_object_id: placement.beamEntry?.objectId || null,
-        position_source: placement.positionSource,
-        geo_debug: placement.geoDebug,
-        originalPoint: placement.originalPoint || placement.point,
-        offset: placement.offset || { x: 0, y: 0 },
-        finalPoint: placement.point
-    })));
-
     placements.forEach((placement) => {
         microAddDetectionMarker(
             svgElement,
@@ -2539,6 +2681,7 @@ function aggregateSeverityCountByTarget(alertRows) {
         const severity = String((row && row.priority) || "").trim();
 
         if (!target) return;
+        // conf: recognized alert severities: Low, Medium, High, Info
         if (!["Low", "Medium", "High", "Info"].includes(severity)) return;
 
         if (!byTarget.has(target)) {
@@ -2634,11 +2777,6 @@ async function refreshAlertsForCurrentMap() {
             data: requestPayload
         });
 
-        console.log("[Micro Map] get_micro_alerts_bulk_for_asset response", {
-            request: requestPayload,
-            response: response
-        });
-
         if (response && response.status === "success") {
             const alertRows = response.data || [];
 
@@ -2673,6 +2811,7 @@ async function getDates() {
 }
 
 function convertToISO(dateStr) {
+    // conf: date format and ISO output format for the alert range
     var dt = moment.utc(dateStr, "YYYY-MM-DD HH:mm:ssZ");
     return dt.format("YYYY-MM-DD HH:mm:ss.SSSSSS+00:00");
 }
@@ -2720,8 +2859,8 @@ function renderPlansList(plans) {
         const value = String(planName).trim();
         if (!value) return;
         const displayText = microTruncateLabel(value, 28);
-        select.append(`<option value="${value}" title="${value}">${displayText}</option>`);
-        if (deleteSelect.length) deleteSelect.append(`<option value="${value}">${value}</option>`);
+        select.append($("<option>").val(value).attr("title", value).text(displayText));
+        if (deleteSelect.length) deleteSelect.append($("<option>").val(value).text(value));
     });
 
     const hasPlans = !!select.find("option:first").val();
@@ -2749,7 +2888,7 @@ async function getPlansList(selectedPlan = null) {
     const assetRef = ensureCurrentAssetRef();
     if (!assetRef) {
         renderPlansList([]);
-        return;
+        return [];
     }
 
     const response = await $.ajax({
@@ -2831,9 +2970,6 @@ async function loadFloorPlanToDb(planName = null) {
         svg_name: nameToLoad,
     }
 
-    navigationContext.svg_name = nameToLoad;
-    window.microMapNavigationContext = { ...navigationContext };
-
     const response = await $.ajax({
         url: "/micro_map/load_micro_floor_plan",
         type: "POST",
@@ -2845,6 +2981,9 @@ async function loadFloorPlanToDb(planName = null) {
         console.warn("Plan not found or missing SVG content.");
         return false;
     }
+
+    navigationContext.svg_name = nameToLoad;
+    window.microMapNavigationContext = { ...navigationContext };
 
     $("#floor-plan-select").val(nameToLoad);
     $("#manage-delete-plan-dropdown").val(nameToLoad);
@@ -3144,6 +3283,20 @@ async function resetMicroPluginState() {
     closeManageFloorPlansModal();
 }
 
+// The SVG comes from an upload: scripts, on* handlers and javascript: links are removed before it enters the page.
+function microSanitizeSvgElement(svgElement) {
+    svgElement.querySelectorAll("script").forEach((scriptNode) => scriptNode.remove());
+    [svgElement, ...svgElement.querySelectorAll("*")].forEach((node) => {
+        Array.from(node.attributes).forEach((attribute) => {
+            const attributeName = attribute.name.toLowerCase();
+            const isHandler = attributeName.startsWith("on");
+            const isScriptLink = (attributeName === "href" || attributeName.endsWith(":href"))
+                && /^\s*javascript:/i.test(attribute.value);
+            if (isHandler || isScriptLink) node.removeAttribute(attribute.name);
+        });
+    });
+}
+
 function processSvgDocument(svgText, objectRulesById = {}) {
     monitoredElements.clear();
     connectedElementsMap.clear();
@@ -3153,6 +3306,7 @@ function processSvgDocument(svgText, objectRulesById = {}) {
     const parser = new DOMParser();
     const svgDoc = parser.parseFromString(svgText, "image/svg+xml");
     const svgElement = svgDoc.documentElement;
+    microSanitizeSvgElement(svgElement);
     const rawContent = svgElement.getAttribute("content");
     if (!rawContent) {
         console.error("Missing content attribute.");
@@ -3176,7 +3330,7 @@ function processSvgDocument(svgText, objectRulesById = {}) {
         const connection = microGetObjectAttr(obj, "connection");
         const type = microGetObjectAttr(obj, "type");
 
-        const visualGroup = svgElement.querySelector(`[data-cell-id="${objectId}"]`);
+        const visualGroup = svgElement.querySelector(`[data-cell-id="${CSS.escape(objectId)}"]`);
         if (!visualGroup) return;
 
         const shapes = Array.from(visualGroup.querySelectorAll("rect, path, polygon, circle, ellipse"));
@@ -3244,23 +3398,6 @@ function processSvgDocument(svgText, objectRulesById = {}) {
         monitoredElements.set(objectId, entry);
     });
 
-    console.log("[Micro Map] monitored SVG entries", Array.from(monitoredElements.entries()).map(([objectId, entry]) => ({
-        objectId,
-        type: entry.type,
-        target: entry.target,
-        connection: entry.connection,
-        sensor_ip: entry.sensor_ip,
-        sensor_name: entry.sensor_name,
-        sensor_hostname: entry.sensor_hostname,
-        sensor_location: entry.sensor_location,
-        beam_id: entry.beam_id,
-        location: entry.location,
-        marker_x_ratio: entry.marker_x_ratio,
-        marker_y_ratio: entry.marker_y_ratio
-    })));
-
-    console.log("[Micro Map] connected elements", Array.from(connectedElementsMap.entries()));
-
     const container = document.getElementById("svg-container");
     container.innerHTML = "";
     container.appendChild(svgElement);
@@ -3305,6 +3442,7 @@ function restoreShapeOriginalPaint(shape, original) {
     setShapePaint(shape, original.prop, original.value);
 }
 
+// conf: blink defaults: 4 blinks, 300 ms interval, black color
 function blinkElement(id, times = 4, interval = 300, blinkColor = "black", offColor = null, forceProp = null) {
     const data = monitoredElements.get(id);
     if (!data) {
@@ -3366,6 +3504,7 @@ function blinkRandomElement() {
 
 function blinkConnectedElement(id, times = 4, interval = 300) {
     // Beam elements are fill-based: blink the fill (center), not the stroke (border).
+    // conf: beam blink color red with transparent off state
     blinkElement(id, times, interval, "red", "transparent", "fill");
 }
 
@@ -3433,6 +3572,7 @@ function microResolveDetectionIconName(row) {
         ? row.source_category
         : [row?.source_category].filter(Boolean);
 
+    // conf: category string that selects the human icon: Object.LivingBeings.Human
     if (categories.includes("Object.LivingBeings.Human")) {
         return "human";
     }
@@ -3440,6 +3580,7 @@ function microResolveDetectionIconName(row) {
     return "fallback";
 }
 
+// conf: marker collision tolerance (4 px)
 function microGetMarkerCollisionKey(point, tolerance = 4) {
     if (!point) return "";
 
@@ -3453,6 +3594,7 @@ function microGetMarkerCollisionKey(point, tolerance = 4) {
     return `${x}:${y}`;
 }
 
+// conf: spacing (44 px) used to spread overlapping markers
 function microGetCollisionOffset(index, total, spacing = 44) {
     if (total <= 1) {
         return { x: 0, y: 0 };
